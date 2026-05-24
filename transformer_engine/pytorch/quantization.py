@@ -384,6 +384,7 @@ class FP8GlobalState:
     fp8_distributed_group: Optional[dist_group_type] = None
     fp8_parameters: bool = False
     high_precision_init_val: bool = False
+    allow_mxfp8_fallback: bool = False
     is_first_fp8_module: bool = False
     fp8_graph_capturing: bool = False
     autocast_depth: int = 0
@@ -554,6 +555,11 @@ class FP8GlobalStateManager:
     def with_high_precision_init_val(cls) -> bool:
         """Should the high precision initial values be stored with FP8 parameters"""
         return cls.quantization_state.high_precision_init_val
+
+    @classmethod
+    def allow_mxfp8_fallback(cls) -> bool:
+        """Whether MXFP8 GEMM fallback paths are allowed."""
+        return cls.quantization_state.allow_mxfp8_fallback
 
     @classmethod
     def fp8_graph_capturing(cls) -> bool:
@@ -819,6 +825,10 @@ def fp8_model_init(
     enabled: bool = True,
     recipe: Optional[Recipe] = None,
     preserve_high_precision_init_val: bool = False,
+    *,
+    param_storage: Optional[str] = None,
+    store_master_weight: Optional[bool] = None,
+    allow_fallback: bool = False,
 ) -> None:
     """
     .. warning::
@@ -841,6 +851,9 @@ def fp8_model_init(
         enabled=enabled,
         recipe=recipe,
         preserve_high_precision_init_val=preserve_high_precision_init_val,
+        param_storage=param_storage,
+        store_master_weight=store_master_weight,
+        allow_fallback=allow_fallback,
     ):
         yield
 
@@ -850,6 +863,10 @@ def quantized_model_init(
     enabled: bool = True,
     recipe: Optional[Recipe] = None,
     preserve_high_precision_init_val: bool = False,
+    *,
+    param_storage: Optional[str] = None,
+    store_master_weight: Optional[bool] = None,
+    allow_fallback: bool = False,
 ) -> None:
     """
     Context manager for initialization of quantized parameters.
@@ -892,21 +909,57 @@ def quantized_model_init(
              users should call `clear_high_precision_init_val()` to release this CPU memory.
 
              This functionality is *EXPERIMENTAL*.
+    param_storage : str, optional
+             Explicit persistent parameter storage format. ``"mxfp8"`` and
+             ``"mxfp8_e4m3"`` select MXFP8 persistent parameter storage and require
+             an :class:`MXFP8BlockScaling` recipe.
+    store_master_weight : bool, optional
+             Whether to keep a dense high-precision master weight attached to the module.
+             Persistent MXFP8 module storage does not support this; use optimizer-owned
+             master weights instead.
+    allow_fallback : bool, default = False
+             Whether explicit MXFP8 fallback implementations may run if a requested
+             cc 12.0 MXFP8 GEMM has no TE/cuBLASLt kernel. Disabled by default so
+             persistent MXFP8 runs fail fast instead of silently materializing BF16
+             operands.
     """
+
+    if store_master_weight:
+        raise ValueError(
+            "store_master_weight=True is not supported by quantized_model_init; "
+            "use optimizer-owned master weights instead."
+        )
+    if param_storage is not None:
+        normalized_param_storage = param_storage.lower()
+        if normalized_param_storage not in ("mxfp8", "mxfp8_e4m3"):
+            raise ValueError(
+                "Unsupported param_storage value "
+                f"{param_storage!r}; expected 'mxfp8' or 'mxfp8_e4m3'."
+            )
+        if recipe is None:
+            recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+        elif not recipe.mxfp8():
+            raise ValueError(
+                "param_storage='mxfp8' requires an MXFP8BlockScaling recipe."
+            )
+        enabled = True
 
     qstate = FP8GlobalStateManager.quantization_state
     _fp8_parameters = qstate.fp8_parameters
     _fp8_recipe = qstate.fp8_recipe
     _high_precision_init_val = qstate.high_precision_init_val
+    _allow_mxfp8_fallback = qstate.allow_mxfp8_fallback
     qstate.fp8_parameters = enabled
     qstate.fp8_recipe = get_default_fp8_recipe() if recipe is None else recipe
     qstate.high_precision_init_val = preserve_high_precision_init_val
+    qstate.allow_mxfp8_fallback = allow_fallback
     try:
         yield
     finally:
         qstate.fp8_parameters = _fp8_parameters
         qstate.fp8_recipe = _fp8_recipe
         qstate.high_precision_init_val = _high_precision_init_val
+        qstate.allow_mxfp8_fallback = _allow_mxfp8_fallback
 
 
 def fp8_autocast(

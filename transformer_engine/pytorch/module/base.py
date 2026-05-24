@@ -39,7 +39,7 @@ from ..distributed import (
     in_fp8_activation_recompute_phase,
     _fsdp_gather_tensors,
 )
-from ..constants import dist_group_type
+from ..constants import MXFP8_BLOCK_SCALING_SIZE, dist_group_type
 from ..cpp_extensions.gemm import _NUM_MAX_UB_STREAMS
 from ..quantized_tensor import QuantizedTensor, QuantizedTensorStorage, Quantizer
 from ..tensor.float8_tensor import Float8Quantizer, Float8CurrentScalingQuantizer
@@ -787,6 +787,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         self.param_init_meta = {}
         self.primary_weights_in_fp8 = FP8GlobalStateManager.with_fp8_parameters()
         self.preserve_high_precision_init_val = FP8GlobalStateManager.with_high_precision_init_val()
+        self.allow_mxfp8_fallback = FP8GlobalStateManager.allow_mxfp8_fallback()
         self.fsdp_wrapped = False
         self.fsdp_group = None
         self._fp8_workspaces: Dict[str, QuantizedTensor] = {}
@@ -795,6 +796,12 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         self.wgrad_store = None
         self._output_quantizer_role: Optional[QuantizerRole] = None
         self._grad_input_quantizer_role: Optional[QuantizerRole] = None
+        self._kernel_telemetry: Dict[str, Any] = {
+            "last_forward_kernel": None,
+            "last_dgrad_kernel": None,
+            "last_wgrad_kernel": None,
+            "fallback_count": 0,
+        }
 
         if not TEDebugState.debug_enabled:
             TEDebugState.initialize()
@@ -814,6 +821,122 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         parameters and buffers.
         """
         super().__setattr__(name, value)
+
+    def _primary_quantized_weight(self) -> Optional[QuantizedTensorStorage]:
+        """Return the first quantized module weight, if one exists."""
+        for name in getattr(self, "weight_names", []):
+            tensor = getattr(self, name, None)
+            if isinstance(tensor, DTensor):
+                tensor = tensor._local_tensor
+            if isinstance(tensor, QuantizedTensorStorage):
+                return tensor
+        return None
+
+    @staticmethod
+    def _fp8_format_name(fp8_dtype: tex.DType) -> str:
+        """Return a stable lowercase name for a TE FP8 dtype enum."""
+        if fp8_dtype == tex.DType.kFloat8E4M3:
+            return "e4m3"
+        if fp8_dtype == tex.DType.kFloat8E5M2:
+            return "e5m2"
+        return str(fp8_dtype).lower()
+
+    @property
+    def weight_storage_format(self) -> Optional[str]:
+        """Canonical persistent storage format for the module's weight."""
+        weight = self._primary_quantized_weight()
+        if isinstance(weight, MXFP8TensorStorage):
+            return f"mxfp8_{self._fp8_format_name(weight._fp8_dtype)}"
+        if isinstance(weight, QuantizedTensorStorage):
+            return weight.__class__.__name__
+        return None
+
+    @property
+    def weight_compute_format(self) -> Optional[str]:
+        """Compute format used by the module's persistent quantized weight."""
+        return self.weight_storage_format
+
+    @property
+    def weight_rowwise_payload_dtype(self) -> Optional[torch.dtype]:
+        """Raw rowwise weight payload dtype, when materialized."""
+        weight = self._primary_quantized_weight()
+        if isinstance(weight, MXFP8TensorStorage) and weight._rowwise_data is not None:
+            return weight._rowwise_data.dtype
+        return None
+
+    @property
+    def weight_columnwise_payload_dtype(self) -> Optional[torch.dtype]:
+        """Raw columnwise weight payload dtype, when materialized."""
+        weight = self._primary_quantized_weight()
+        if isinstance(weight, MXFP8TensorStorage) and weight._columnwise_data is not None:
+            return weight._columnwise_data.dtype
+        return None
+
+    @property
+    def weight_scale_dtype(self) -> Optional[torch.dtype]:
+        """Scale tensor dtype for the module's persistent quantized weight."""
+        weight = self._primary_quantized_weight()
+        if isinstance(weight, MXFP8TensorStorage):
+            if weight._rowwise_scale_inv is not None:
+                return weight._rowwise_scale_inv.dtype
+            if weight._columnwise_scale_inv is not None:
+                return weight._columnwise_scale_inv.dtype
+        return None
+
+    @property
+    def weight_block_size(self) -> Optional[int]:
+        """MXFP8 block size for the module's persistent quantized weight."""
+        if isinstance(self._primary_quantized_weight(), MXFP8TensorStorage):
+            return MXFP8_BLOCK_SCALING_SIZE
+        return None
+
+    @property
+    def has_dense_master_weight(self) -> bool:
+        """Whether the module itself retains a dense master copy of its weight."""
+        for name in getattr(self, "weight_names", []):
+            tensor = getattr(self, name, None)
+            if isinstance(tensor, DTensor):
+                tensor = tensor._local_tensor
+            get_init_val = getattr(tensor, "get_high_precision_init_val", None)
+            if get_init_val is not None and get_init_val() is not None:
+                return True
+        return False
+
+    @property
+    def last_forward_kernel(self) -> Optional[str]:
+        """Last forward GEMM kernel path recorded by this module."""
+        return self._kernel_telemetry["last_forward_kernel"]
+
+    @property
+    def last_dgrad_kernel(self) -> Optional[str]:
+        """Last dgrad GEMM kernel path recorded by this module."""
+        return self._kernel_telemetry["last_dgrad_kernel"]
+
+    @property
+    def last_wgrad_kernel(self) -> Optional[str]:
+        """Last wgrad GEMM kernel path recorded by this module."""
+        return self._kernel_telemetry["last_wgrad_kernel"]
+
+    @property
+    def fallback_count(self) -> int:
+        """Number of explicit fallback GEMM paths used by this module."""
+        return self._kernel_telemetry["fallback_count"]
+
+    def get_persistent_weight_metadata(self) -> Dict[str, Any]:
+        """Return persistent quantized weight metadata for programmatic checks."""
+        return {
+            "weight_storage_format": self.weight_storage_format,
+            "weight_compute_format": self.weight_compute_format,
+            "weight_rowwise_payload_dtype": self.weight_rowwise_payload_dtype,
+            "weight_columnwise_payload_dtype": self.weight_columnwise_payload_dtype,
+            "weight_scale_dtype": self.weight_scale_dtype,
+            "weight_block_size": self.weight_block_size,
+            "has_dense_master_weight": self.has_dense_master_weight,
+            "last_forward_kernel": self.last_forward_kernel,
+            "last_dgrad_kernel": self.last_dgrad_kernel,
+            "last_wgrad_kernel": self.last_wgrad_kernel,
+            "fallback_count": self.fallback_count,
+        }
 
     @property
     def output_quantizer_role(self) -> Optional[QuantizerRole]:
@@ -1640,6 +1763,14 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                 quantizer = self.quantizers["scaling_fwd"][fp8_meta_index]
                 if quantizer is None:
                     raise RuntimeError("Weight quantizer has not been initialized")
+                if isinstance(quantizer, MXFP8Quantizer) and not quantizer.is_quantizable(param):
+                    raise RuntimeError(
+                        "MXFP8 persistent weight shape is unsupported: expected at least "
+                        "2 dimensions, the last dimension divisible by "
+                        f"{MXFP8_BLOCK_SCALING_SIZE}, "
+                        "and the product of all leading dimensions divisible by "
+                        f"{MXFP8_BLOCK_SCALING_SIZE}; got shape {tuple(param.shape)}."
+                    )
                 quantizer.set_usage(rowwise=True, columnwise=torch.is_grad_enabled())
                 quantizer.internal = False
                 if is_dtensor and isinstance(

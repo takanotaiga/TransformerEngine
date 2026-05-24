@@ -89,6 +89,50 @@ def _is_mxfp8_tensor(tensor: Any) -> bool:
     return isinstance(getattr(tensor, "_quantizer", None), MXFP8Quantizer)
 
 
+def _is_mxfp8_gemm(quantization_params: Optional[Quantizer], *operands: Any) -> bool:
+    """Return whether a GEMM path is using MXFP8 operands or output quantization."""
+    return isinstance(quantization_params, MXFP8Quantizer) or any(
+        _is_mxfp8_tensor(operand) for operand in operands
+    )
+
+
+def _record_gemm_kernel(
+    telemetry: Optional[Dict[str, Any]],
+    key: str,
+    kernel: str,
+    quantization_params: Optional[Quantizer],
+    *operands: Any,
+) -> None:
+    """Record a stable GEMM path label for module-level introspection."""
+    if telemetry is None:
+        return
+    suffix = ":mxfp8" if _is_mxfp8_gemm(quantization_params, *operands) else ""
+    telemetry[key] = f"{kernel}{suffix}"
+
+
+def _record_mxfp8_fallback(
+    telemetry: Optional[Dict[str, Any]],
+    key: str,
+    fallback_kernel: str,
+) -> None:
+    """Record an explicit MXFP8 fallback path."""
+    if telemetry is None:
+        return
+    telemetry[key] = fallback_kernel
+    telemetry["fallback_count"] += 1
+
+
+def _raise_cc120_mxfp8_gemm_error(kind: str, err: RuntimeError) -> None:
+    """Raise a clear error for disabled cc 12.0 MXFP8 fallback paths."""
+    raise RuntimeError(
+        f"MXFP8 {kind} GEMM on compute capability 12.0 failed in TE/cuBLASLt and "
+        "fallback is disabled. This persistent MXFP8 path will not materialize "
+        "BF16 operands silently. Set module.allow_mxfp8_fallback=True or create "
+        "the module with quantized_model_init(..., allow_fallback=True) only if "
+        "an explicit high-precision torch.matmul fallback is acceptable."
+    ) from err
+
+
 def _cc120_mxfp8_wgrad_fallback_available(
     x: torch.Tensor,
     dy: torch.Tensor,
@@ -279,6 +323,8 @@ class LinearFwdArgs:
     # --- Misc ---
     cpu_offloading: bool
     is_grad_enabled: bool
+    telemetry: Optional[Dict[str, Any]]
+    allow_mxfp8_fallback: bool
 
 
 @dataclass(slots=True)
@@ -348,6 +394,8 @@ class LinearBwdArgs:
     # --- Misc ---
     cpu_offloading: bool = False
     owns_input: bool = False
+    telemetry: Optional[Dict[str, Any]] = None
+    allow_mxfp8_fallback: bool = False
 
     # --- Per-backward scratch state (populated inside _linear_backward) ---
     ub_obj_gradout: Optional[Any] = None
@@ -613,6 +661,14 @@ def _linear_forward_impl(
         ub_type=ub_type,
         extra_output=reduce_scatter_out,
     )
+    _record_gemm_kernel(
+        args.telemetry,
+        "last_forward_kernel",
+        "te_general_gemm",
+        output_quantizer,
+        weightmat,
+        inputmat_total,
+    )
     nvtx_range_pop(f"{nvtx_label}.gemm")
     # ------------------------------------------------------
     # Finished forward GEMM...
@@ -812,6 +868,8 @@ def _linear_setup_ctx(
 
     # Misc
     bwd_args.cpu_offloading = fwd_args.cpu_offloading
+    bwd_args.telemetry = fwd_args.telemetry
+    bwd_args.allow_mxfp8_fallback = fwd_args.allow_mxfp8_fallback
 
     if backward_override is not None:
         bwd_args.fp8 = False
@@ -1123,21 +1181,41 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
                 "bulk_overlap": bwd_args.ub_bulk_dgrad,
                 "accumulate": False,
             }
-            if _cc120_mxfp8_dgrad_fallback_available(
-                weight_for_dgrad,
-                grad_output,
-                dgrad_gemm_kwargs,
-            ):
+            try:
+                gemm_out, *_, reduce_scatter_out = general_gemm(
+                    weight_for_dgrad,
+                    grad_output,
+                    **dgrad_gemm_kwargs,
+                )
+                _record_gemm_kernel(
+                    bwd_args.telemetry,
+                    "last_dgrad_kernel",
+                    "te_general_gemm",
+                    grad_input_quantizer,
+                    weight_for_dgrad,
+                    grad_output,
+                )
+            except RuntimeError as err:
+                if not _cc120_mxfp8_dgrad_fallback_available(
+                    weight_for_dgrad,
+                    grad_output,
+                    dgrad_gemm_kwargs,
+                ):
+                    raise
+                if not (
+                    bwd_args.allow_mxfp8_fallback
+                    or FP8GlobalStateManager.allow_mxfp8_fallback()
+                ):
+                    _raise_cc120_mxfp8_gemm_error("dgrad", err)
                 gemm_out = _cc120_mxfp8_dgrad_fallback(
                     weight_for_dgrad,
                     grad_output,
                     dgrad_gemm_kwargs,
                 )
-            else:
-                gemm_out, *_, reduce_scatter_out = general_gemm(
-                    weight_for_dgrad,
-                    grad_output,
-                    **dgrad_gemm_kwargs,
+                _record_mxfp8_fallback(
+                    bwd_args.telemetry,
+                    "last_dgrad_kernel",
+                    "torch_matmul_fallback:mxfp8_dgrad",
                 )
             nvtx_range_pop(f"{nvtx_label}.dgrad_gemm")
 
@@ -1298,10 +1376,30 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
 
                 """
                 nvtx_range_push(f"{nvtx_label}.wgrad_gemm")
-                if _cc120_mxfp8_wgrad_fallback_available(x, dy, wgrad_gemm_kwargs):
-                    dw, db = _cc120_mxfp8_wgrad_fallback(x, dy, wgrad_gemm_kwargs)
-                else:
+                try:
                     dw, db, *_ = general_gemm(x, dy, **wgrad_gemm_kwargs)
+                    _record_gemm_kernel(
+                        bwd_args.telemetry,
+                        "last_wgrad_kernel",
+                        "te_general_gemm",
+                        grad_weight_quantizer,
+                        x,
+                        dy,
+                    )
+                except RuntimeError as err:
+                    if not _cc120_mxfp8_wgrad_fallback_available(x, dy, wgrad_gemm_kwargs):
+                        raise
+                    if not (
+                        bwd_args.allow_mxfp8_fallback
+                        or FP8GlobalStateManager.allow_mxfp8_fallback()
+                    ):
+                        _raise_cc120_mxfp8_gemm_error("wgrad", err)
+                    dw, db = _cc120_mxfp8_wgrad_fallback(x, dy, wgrad_gemm_kwargs)
+                    _record_mxfp8_fallback(
+                        bwd_args.telemetry,
+                        "last_wgrad_kernel",
+                        "torch_matmul_fallback:mxfp8_wgrad",
+                    )
                 nvtx_range_pop(f"{nvtx_label}.wgrad_gemm")
                 return dw, db
 
@@ -2039,6 +2137,8 @@ class Linear(TransformerEngineBaseModule):
                 # misc
                 cpu_offloading=is_cpu_offload_enabled(),
                 is_grad_enabled=is_grad_enabled,
+                telemetry=self._kernel_telemetry,
+                allow_mxfp8_fallback=self.allow_mxfp8_fallback,
             )
             out, new_weight_workspace = linear_fn(
                 *autograd_ctx,

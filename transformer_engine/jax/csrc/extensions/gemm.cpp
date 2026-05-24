@@ -215,7 +215,7 @@ Error_Type GemmV2FFI(cudaStream_t stream, Buffer_Type lhs, Buffer_Type lhs_scale
   auto workspace_ = TensorWrapper(workspace_ptr, std::vector<size_t>{workspace_size}, DType::kByte);
 
   // NOTE: TensorWrapper operands are always rowwise for full-precision GEMM, or FP8 GEMM when
-  //       device supports non-TN layouts (compute capability >= 10.0, excluding 12.x)
+  //       device supports non-TN layouts (compute capability >= 10.0)
   bool always_rowwise =
       (config.scaling_mode == JAXX_Scaling_Mode::NO_SCALING ||
        (is_tensor_scaling(config.scaling_mode) && nvte_is_non_tn_fp8_gemm_supported()));
