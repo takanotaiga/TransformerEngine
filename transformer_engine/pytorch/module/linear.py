@@ -33,6 +33,7 @@ from ..utils import (
     cast_if_needed,
     clear_tensor_data,
     divide,
+    get_device_compute_capability,
     init_method_constant,
     needs_quantized_gemm,
     assert_dim_for_fp8_exec,
@@ -81,6 +82,132 @@ __all__ = ["Linear"]
 
 
 TensorOrQuantized = Union[torch.Tensor, QuantizedTensorStorage]
+
+
+def _is_mxfp8_tensor(tensor: Any) -> bool:
+    """Return whether a tensor is backed by MXFP8 data."""
+    return isinstance(getattr(tensor, "_quantizer", None), MXFP8Quantizer)
+
+
+def _cc120_mxfp8_wgrad_fallback_available(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    gemm_kwargs: Dict[str, Any],
+) -> bool:
+    """Check whether to use the cc 12.0 MXFP8 wgrad fallback."""
+    if get_device_compute_capability() != (12, 0):
+        return False
+    if gemm_kwargs["layout"] != "NT" or not gemm_kwargs["grad"]:
+        return False
+    if (
+        gemm_kwargs["ub"] is not None
+        or gemm_kwargs["ub_type"] is not None
+        or gemm_kwargs["extra_output"] is not None
+        or gemm_kwargs["bulk_overlap"]
+    ):
+        return False
+    return (
+        isinstance(gemm_kwargs["quantization_params"], MXFP8Quantizer)
+        or _is_mxfp8_tensor(x)
+        or _is_mxfp8_tensor(dy)
+    )
+
+
+def _dequantize_for_cc120_mxfp8_wgrad(
+    tensor: torch.Tensor,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Convert MXFP8/quantized wgrad operands to a plain high-precision tensor."""
+    if isinstance(tensor, QuantizedTensorStorage):
+        return tensor.dequantize(dtype=dtype)
+    return cast_if_needed(tensor, dtype)
+
+
+def _cc120_mxfp8_wgrad_fallback(
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    gemm_kwargs: Dict[str, Any],
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Compute MXFP8 Linear wgrad with torch matmul on cc 12.0.
+
+    CUDA 12.x cuBLASLt currently does not return an algorithm for the MXFP8
+    NT wgrad layout on RTX PRO 6000 Blackwell. Keep TE's MXFP8 fprop/dgrad
+    path, but compute the parameter gradient in the requested activation
+    dtype until cuBLASLt exposes a supported kernel for this layout.
+    """
+    out_dtype = gemm_kwargs["out_dtype"]
+    if out_dtype is None:
+        out_dtype = torch.bfloat16
+
+    x_hp = _dequantize_for_cc120_mxfp8_wgrad(x, out_dtype).reshape(-1, x.size(-1))
+    dy_hp = _dequantize_for_cc120_mxfp8_wgrad(dy, out_dtype).reshape(-1, dy.size(-1))
+    dw = torch.matmul(dy_hp.transpose(0, 1), x_hp)
+
+    out = gemm_kwargs["out"]
+    if out is not None:
+        dw = dw.to(dtype=out.dtype)
+        if gemm_kwargs["accumulate"]:
+            out.add_(dw)
+        else:
+            out.copy_(dw)
+        dw = out
+    else:
+        dw = dw.to(dtype=out_dtype)
+
+    db = None
+    bias = gemm_kwargs["bias"]
+    if bias is not None:
+        db = dy_hp.sum(dim=0).to(dtype=bias.dtype)
+    return dw, db
+
+
+def _cc120_mxfp8_dgrad_fallback_available(
+    weight: torch.Tensor,
+    dy: torch.Tensor,
+    gemm_kwargs: Dict[str, Any],
+) -> bool:
+    """Check whether to use the cc 12.0 MXFP8 dgrad fallback."""
+    if get_device_compute_capability() != (12, 0):
+        return False
+    if gemm_kwargs["layout"] != "NN" or not gemm_kwargs["grad"]:
+        return False
+    if (
+        gemm_kwargs["ub"] is not None
+        or gemm_kwargs["ub_type"] is not None
+        or gemm_kwargs["extra_output"] is not None
+        or gemm_kwargs["bulk_overlap"]
+    ):
+        return False
+    return (
+        isinstance(gemm_kwargs["quantization_params"], MXFP8Quantizer)
+        or _is_mxfp8_tensor(weight)
+        or _is_mxfp8_tensor(dy)
+    )
+
+
+def _cc120_mxfp8_dgrad_fallback(
+    weight: torch.Tensor,
+    dy: torch.Tensor,
+    gemm_kwargs: Dict[str, Any],
+) -> torch.Tensor:
+    """Compute MXFP8 Linear dgrad with torch matmul on cc 12.0."""
+    out_dtype = gemm_kwargs["out_dtype"]
+    if out_dtype is None:
+        out_dtype = torch.bfloat16
+
+    weight_hp = _dequantize_for_cc120_mxfp8_wgrad(weight, out_dtype)
+    dy_hp = _dequantize_for_cc120_mxfp8_wgrad(dy, out_dtype).reshape(-1, dy.size(-1))
+    dx = torch.matmul(dy_hp, weight_hp)
+
+    out = gemm_kwargs["out"]
+    if out is not None:
+        dx = dx.to(dtype=out.dtype)
+        if gemm_kwargs["accumulate"]:
+            out.add_(dx)
+        else:
+            out.copy_(dx)
+        return out
+    return dx.to(dtype=out_dtype)
 
 
 @dataclass(slots=True)
@@ -983,20 +1110,35 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
                 weight_for_dgrad = saved_weight
                 if isinstance(weight_for_dgrad, QuantizedTensorStorage):
                     weight_for_dgrad = weight_for_dgrad.dequantize(dtype=bwd_args.activation_dtype)
-            gemm_out, *_, reduce_scatter_out = general_gemm(
+            dgrad_gemm_kwargs = {
+                "layout": "NN",
+                "grad": True,
+                "quantization_params": grad_input_quantizer,
+                "out": gemm_out,
+                "out_dtype": bwd_args.activation_dtype,
+                "use_split_accumulator": use_split_accumulator,
+                "ub": ub_obj_dgrad,
+                "ub_type": ub_type_dgrad,
+                "extra_output": reduce_scatter_out,
+                "bulk_overlap": bwd_args.ub_bulk_dgrad,
+                "accumulate": False,
+            }
+            if _cc120_mxfp8_dgrad_fallback_available(
                 weight_for_dgrad,
                 grad_output,
-                layout="NN",
-                grad=True,
-                quantization_params=grad_input_quantizer,
-                out=gemm_out,
-                out_dtype=bwd_args.activation_dtype,
-                use_split_accumulator=use_split_accumulator,
-                ub=ub_obj_dgrad,
-                ub_type=ub_type_dgrad,
-                extra_output=reduce_scatter_out,
-                bulk_overlap=bwd_args.ub_bulk_dgrad,
-            )
+                dgrad_gemm_kwargs,
+            ):
+                gemm_out = _cc120_mxfp8_dgrad_fallback(
+                    weight_for_dgrad,
+                    grad_output,
+                    dgrad_gemm_kwargs,
+                )
+            else:
+                gemm_out, *_, reduce_scatter_out = general_gemm(
+                    weight_for_dgrad,
+                    grad_output,
+                    **dgrad_gemm_kwargs,
+                )
             nvtx_range_pop(f"{nvtx_label}.dgrad_gemm")
 
             # FSDP2 only handles deallocation all-gathered weights that it allocates.
@@ -1156,7 +1298,10 @@ def _linear_backward(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None], ..
 
                 """
                 nvtx_range_push(f"{nvtx_label}.wgrad_gemm")
-                dw, db, *_ = general_gemm(x, dy, **wgrad_gemm_kwargs)
+                if _cc120_mxfp8_wgrad_fallback_available(x, dy, wgrad_gemm_kwargs):
+                    dw, db = _cc120_mxfp8_wgrad_fallback(x, dy, wgrad_gemm_kwargs)
+                else:
+                    dw, db, *_ = general_gemm(x, dy, **wgrad_gemm_kwargs)
                 nvtx_range_pop(f"{nvtx_label}.wgrad_gemm")
                 return dw, db
 
