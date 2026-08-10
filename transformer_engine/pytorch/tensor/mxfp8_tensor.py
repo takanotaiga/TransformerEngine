@@ -628,7 +628,27 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
                 # rowwise and columnwise data/scale_inv need to be allgathered.
                 sharded_tensors += (self._columnwise_data, columnwise_scale_inv)
 
-        metadata = (self._fp8_dtype, rowwise_usage, columnwise_usage)
+        # PyTorch FSDP2 collapses the extension all-gather outputs to a single
+        # tensor when an HSDP mesh has a trivial shard dimension (for example,
+        # ``("replicate", "shard") == (N, 1)``). MXFP8 normally returns a
+        # data tensor and an E8M0 scale tensor for each active orientation, so
+        # post-all-gather would otherwise receive fewer outputs than pre-all-
+        # gather returned. Pack all active uint8 payloads into one buffer for
+        # this topology and reconstruct views in ``fsdp_post_all_gather``.
+        # FSDP passes the HSDP shard submesh (not the parent 2-D mesh) to
+        # extension hooks, so this is a 1-D mesh of size one for (N, 1).
+        trivial_hsdp_shard = mesh.size() == 1
+        if trivial_hsdp_shard:
+            if any(tensor is None for tensor in sharded_tensors):
+                raise RuntimeError("MXFP8 FSDP2 all-gather payload is missing an active tensor")
+            packed_shapes = tuple(tuple(tensor.shape) for tensor in sharded_tensors)
+            packed_payload = torch.cat(
+                tuple(tensor.contiguous().view(-1) for tensor in sharded_tensors)
+            )
+            sharded_tensors = (packed_payload,)
+            metadata = (self._fp8_dtype, rowwise_usage, columnwise_usage, packed_shapes)
+        else:
+            metadata = (self._fp8_dtype, rowwise_usage, columnwise_usage)
         return sharded_tensors, metadata
 
     def fsdp_post_all_gather(
@@ -651,11 +671,41 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
             Tuple[MXFP8Tensor, Tuple[torch.Tensor, ...]]: Allgathered MXFP8Tensor and tuple of internal tensors
             used by the MXFP8Tensor that was being computed after allgather.
         """
-        fp8_dtype, rowwise_usage, columnwise_usage = metadata
-        rowwise_data, rowwise_scale_inv = all_gather_outputs[:2] if rowwise_usage else (None, None)
-        columnwise_data, columnwise_scale_inv = (
-            all_gather_outputs[-2:] if columnwise_usage else (None, None)
-        )
+        if len(metadata) == 4:
+            fp8_dtype, rowwise_usage, columnwise_usage, packed_shapes = metadata
+            if len(all_gather_outputs) != 1:
+                raise RuntimeError(
+                    "Packed MXFP8 HSDP all-gather expected one output, got "
+                    f"{len(all_gather_outputs)}"
+                )
+            packed_payload = all_gather_outputs[0].view(-1)
+            expected_numel = sum(math.prod(shape) for shape in packed_shapes)
+            if packed_payload.numel() != expected_numel:
+                raise RuntimeError(
+                    "Packed MXFP8 HSDP all-gather output has the wrong size: "
+                    f"expected {expected_numel}, got {packed_payload.numel()}"
+                )
+            unpacked = []
+            offset = 0
+            for shape in packed_shapes:
+                numel = math.prod(shape)
+                unpacked.append(packed_payload[offset : offset + numel].view(shape))
+                offset += numel
+            unpacked = iter(unpacked)
+            rowwise_data, rowwise_scale_inv = (
+                (next(unpacked), next(unpacked)) if rowwise_usage else (None, None)
+            )
+            columnwise_data, columnwise_scale_inv = (
+                (next(unpacked), next(unpacked)) if columnwise_usage else (None, None)
+            )
+        else:
+            fp8_dtype, rowwise_usage, columnwise_usage = metadata
+            rowwise_data, rowwise_scale_inv = (
+                all_gather_outputs[:2] if rowwise_usage else (None, None)
+            )
+            columnwise_data, columnwise_scale_inv = (
+                all_gather_outputs[-2:] if columnwise_usage else (None, None)
+            )
 
         # Add padding to scale_inv tensors to be multiples of [128, 4]for rowwise and [4, 128] for columnwise
         if rowwise_scale_inv is not None:

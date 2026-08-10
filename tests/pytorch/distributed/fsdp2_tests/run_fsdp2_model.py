@@ -225,12 +225,16 @@ def _check_fp8_fsdp2_allgather(model):
             if device_mesh.ndim > 1
             else device_mesh.get_group()
         )
-        # Perform manual allgather on local_tensor. zeros_like will create hp tensor since
-        # torch_dispatch for local_tensor will go down the dequantization route.
+        # Perform the reference all-gather on the explicitly dequantized value.
+        # Its dtype may differ from the wrapper's logical parameter dtype (for
+        # example, FP32 dequantization of a BF16 MXFP8 parameter), so allocate
+        # receive buffers from the dequantized tensor itself.
+        local_dequantized = local_tensor.dequantize()
         gathered_tensor = [
-            torch.zeros_like(local_tensor) for _ in range(dist.get_world_size(group=dist_group))
+            torch.zeros_like(local_dequantized)
+            for _ in range(dist.get_world_size(group=dist_group))
         ]
-        dist.all_gather(gathered_tensor, local_tensor.dequantize(), group=dist_group)
+        dist.all_gather(gathered_tensor, local_dequantized, group=dist_group)
         full_tensor = torch.cat(gathered_tensor, dim=0)
         fp32_allgathered_params[name] = full_tensor
     # FP8 allgather using FSDP2
@@ -308,8 +312,9 @@ def _run_training(args):
         # Zero the parameter gradients
         optimizer.zero_grad()
 
-        input_data = torch.randn(inp_shape, device=device)
-        target = torch.randn(out_shape, device=device)
+        input_dtype = getattr(torch, args.params_dtype)
+        input_data = torch.randn(inp_shape, device=device, dtype=input_dtype)
+        target = torch.randn(out_shape, device=device, dtype=input_dtype)
 
         # NVFP4BlockScaling requires bfloat16 inputs in both the forward and backward passes.
         with (
@@ -370,15 +375,6 @@ NUM_PROCS = int(os.environ.get("WORLD_SIZE", "1"))
 @pytest.mark.parametrize("fp8_init", [False, True])
 @pytest.mark.parametrize("layer_type", ["LayerNormLinear", "TransformerLayer"])
 def test_distributed(recipe_name, fp8_init, sharding_dims, layer_type):
-    if recipe_name == "MXFP8BlockScaling" and fp8_init and len(sharding_dims) == 2:
-        pytest.xfail(
-            "MXFP8BlockScaling + fp8_init + HSDP: fsdp_post_all_gather receives fewer "
-            "all_gather_outputs than the number of tensors sent by fsdp_pre_all_gather "
-            "when the HSDP shard dimension is trivial (size 1). MXFP8 sends 2 tensors "
-            "(data + scale_inv, both uint8) but gets back 1. Float8Tensor avoids this by "
-            "sending only 1 tensor (scale is per-tensor metadata). Fix: concatenate MXFP8 "
-            "data and scale_inv into a single buffer in pre_all_gather, split in post."
-        )
     if recipe_name == "Float8BlockScaling" and fp8_init:
         pytest.xfail(
             "Float8BlockScaling + fp8_init: scale inverse padding is not handled "
